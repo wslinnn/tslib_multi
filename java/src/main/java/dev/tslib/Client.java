@@ -314,6 +314,75 @@ public class Client implements AutoCloseable {
     }
 
     /**
+     * Set the server groups voice is whispered to. An empty array removes the
+     * group targets. Combined with {@link #setWhisperTargets(int[], long[])}.
+     * Has to be set again after a reconnect.
+     *
+     * @param groups target server group IDs (max 10)
+     */
+    public void setWhisperGroups(long[] groups) {
+        checkNotClosed();
+        nativeSetWhisperGroups(nativePtr, groups);
+    }
+
+    /**
+     * Set our own away state, the desktop client's status menu.
+     *
+     * @param away    true for away; false clears the flag and the message
+     * @param message away message, or {@code null} / blank for away without a reason
+     */
+    public void setAway(boolean away, String message) {
+        checkNotClosed();
+        nativeSetAway(nativePtr, away, message);
+    }
+
+    /**
+     * Change our nickname for this session only. The identity file and the
+     * next connect are untouched.
+     *
+     * @param nickname new nickname; must not be blank
+     */
+    public void setNickname(String nickname) {
+        checkNotClosed();
+        nativeSetNickname(nativePtr, nickname);
+    }
+
+    /**
+     * Ask the server for its server group list again. It is requested on
+     * connect; this is for refreshing it.
+     */
+    public void requestServerGroupList() {
+        checkNotClosed();
+        nativeRequestServerGroupList(nativePtr);
+    }
+
+    /** Same as {@link #requestServerGroupList()}, for channel groups. */
+    public void requestChannelGroupList() {
+        checkNotClosed();
+        nativeRequestChannelGroupList(nativePtr);
+    }
+
+    /**
+     * The server's server groups, sorted by id.
+     *
+     * @return empty until the server has answered the list request
+     */
+    public ServerGroup[] getServerGroups() {
+        checkNotClosed();
+        return nativeGetServerGroups(nativePtr);
+    }
+
+    /**
+     * The server's channel groups, sorted by id.
+     *
+     * @return empty until the server has answered the list request
+     */
+    public ChannelGroup[] getChannelGroups() {
+        checkNotClosed();
+        return nativeGetChannelGroups(nativePtr);
+    }
+
+    /**
      * Install a low-latency audio sink. Pass {@code null} to remove it.
      *
      * @param sink callback invoked for every received voice frame
@@ -439,6 +508,13 @@ public class Client implements AutoCloseable {
     private static native void nativeSendAudio(long ptr, byte[] data, int codec);
     private static native void nativeSetAudioSink(long ptr, AudioSink sink);
     private static native void nativeSetWhisperTargets(long ptr, int[] clients, long[] channels);
+    private static native void nativeSetWhisperGroups(long ptr, long[] groups);
+    private static native void nativeSetAway(long ptr, boolean away, String message);
+    private static native void nativeSetNickname(long ptr, String nickname);
+    private static native void nativeRequestServerGroupList(long ptr);
+    private static native void nativeRequestChannelGroupList(long ptr);
+    private static native ServerGroup[] nativeGetServerGroups(long ptr);
+    private static native ChannelGroup[] nativeGetChannelGroups(long ptr);
     private static native void nativeDownloadFile(long ptr, long channelId, String path);
     private static native void nativeUploadFile(long ptr, long channelId, String path, byte[] data, boolean overwrite);
     private static native void nativeListFiles(long ptr, long channelId, String path);

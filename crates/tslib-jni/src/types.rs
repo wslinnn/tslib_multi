@@ -2,6 +2,7 @@ use jni::objects::{JObject, JValue};
 use jni::JNIEnv;
 
 use tslib_core::state::{Channel, ServerInfo, User};
+use tslib_core::GroupSummary;
 
 /// Create a Java `dev.tslib.Channel` object from a Rust `Channel`.
 pub fn create_java_channel<'a>(env: &mut JNIEnv<'a>, ch: &Channel) -> JObject<'a> {
@@ -118,6 +119,31 @@ pub fn create_java_user<'a>(env: &mut JNIEnv<'a>, user: &User) -> JObject<'a> {
             JValue::Long(user.icon_id),
             JValue::Object(&created_at),
             JValue::Object(&last_connected_at),
+        ],
+    )
+    .unwrap_or_else(|_| JObject::null())
+}
+
+/// Create a Java `dev.tslib.ServerGroup` or `dev.tslib.ChannelGroup` object
+/// from a Rust `GroupSummary`. Both classes share the `(id, name, iconId)`
+/// constructor.
+pub fn create_java_group<'a>(
+    env: &mut JNIEnv<'a>,
+    class: &str,
+    group: &GroupSummary,
+) -> JObject<'a> {
+    let name = match env.new_string(&group.name) {
+        Ok(name) => JObject::from(name),
+        Err(_) => return JObject::null(),
+    };
+
+    env.new_object(
+        class,
+        "(JLjava/lang/String;J)V",
+        &[
+            JValue::Long(group.id as i64),
+            JValue::Object(&name),
+            JValue::Long(group.icon_id),
         ],
     )
     .unwrap_or_else(|_| JObject::null())

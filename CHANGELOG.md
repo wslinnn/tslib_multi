@@ -3,6 +3,27 @@
 本项目在 `0.x` 期间遵循“minor 可包含破坏性变更、patch 不破坏”的原则。  
 公开 API 的旧/新对照与迁移片段见 [`docs/api-changes/`](docs/api-changes/README.md)。
 
+## [0.2.3] - 2026-12-14
+
+### Added
+
+- `Client::set_away(away, message)`：离开状态（`clientupdate client_away`，可带 `client_away_message`）。只影响状态显示，语音与文字照常。Java `Client.setAway(boolean, String)`。
+- `Client::set_nickname(nickname)`：只在本次连接内有效的临时昵称（`clientupdate client_nickname`），不动身份文件。Java `Client.setNickname(String)`。
+- `Client::set_whisper_groups(groups)` / `whisper_groups()`：密语的目标服务器组（上限 10），与客户端/频道目标叠加。一帧之内显式目标共用一个 `C2SWhisper` 包，每个服务器组再各发一个 `C2SWhisperNew` 包。Java `Client.setWhisperGroups(long[])`，新增 JNI 符号 `nativeSetWhisperGroups`；`nativeSetWhisperTargets` 保持两参不变。
+- `Client::request_server_group_list()` / `request_channel_group_list()` 与 `list_server_groups()` / `list_channel_groups()`，返回 `GroupSummary { id, name, icon_id }`。Java `getServerGroups()` / `getChannelGroups()` 与新类 `ServerGroup`、`ChannelGroup`。
+
+### Changed
+
+- **名册里自己那一行以本地为准**：`users()` 中自己的昵称与离开状态覆盖为最近一次 `clientupdate` 的值（此前只有输入静音这样做），因为服务器不把 `clientupdate` 回显给发送者。回到在线时离开消息一并清空。
+- **被拒的修改自动回退**：`set_nickname` / `set_away` 带 `returncode` 发送；服务器拒绝时（例如昵称重名）名册回到之前的值并递增视图版本，`CommandError` 事件照常发出。已被更新的同类修改取代的旧修改，其迟到的错误不触发回退。
+- **重连恢复更完整**：重连后重发临时昵称与离开状态、重新请求组列表；密语目标（含组）全部清空，由嵌入方在 `Reconnected` 后重新下发。
+- 连接建立后额外请求 `servergrouplist` 与 `channelgrouplist`，用于给名册里的组 id 配名字。
+
+### Notes
+
+- 迁移说明见 [`docs/api-changes/v0.2.3.md`](docs/api-changes/v0.2.3.md)。
+- 未改动 `tslib-ffi`、`tslib-python`。
+
 ## [0.2.2] - 2026-11-16
 
 ### Fixed

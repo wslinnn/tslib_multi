@@ -144,6 +144,25 @@ const MAX_AUDIO_PAYLOAD: usize = tsproto::MAX_UDP_PACKET_LENGTH - AUDIO_PACKET_O
 const MAX_WHISPER_CLIENTS: usize = 32;
 const MAX_WHISPER_CHANNELS: usize = 255;
 
+/// Server groups one whisper may name. Every group is a packet of its own per
+/// captured frame, so the cap bounds the per-frame send cost.
+const MAX_WHISPER_GROUPS: usize = 10;
+
+/// A change to our own nickname or away state that the server has neither
+/// accepted nor refused. The state book shows the new value right away, so a
+/// refusal has to take it back. Keyed by the server return code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingSelfUpdate {
+    Nickname {
+        attempted: String,
+        previous: String,
+    },
+    Away {
+        attempted: (bool, Option<String>),
+        previous: (bool, Option<String>),
+    },
+}
+
 /// In-flight `ftgetfilelist` request, keyed by the server return code.
 struct PendingFileList {
     channel_id: u64,
@@ -212,6 +231,16 @@ fn validate_whisper_targets(clients: &[u16], channels: &[u64]) -> Result<()> {
         return Err(Error::InvalidArgument(format!(
             "whisper channels {} exceeds {MAX_WHISPER_CHANNELS}",
             channels.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_whisper_groups(groups: &[u64]) -> Result<()> {
+    if groups.len() > MAX_WHISPER_GROUPS {
+        return Err(Error::InvalidArgument(format!(
+            "whisper groups {} exceeds {MAX_WHISPER_GROUPS}",
+            groups.len()
         )));
     }
     Ok(())
@@ -455,6 +484,15 @@ pub struct Client {
     /// tsclientlib's state book doesn't reflect our clientupdate commands
     /// (the server doesn't echo them back), so we track it separately.
     self_input_muted: Option<bool>,
+    /// Local override for our own nickname, for the same reason as the mute
+    /// flag: a `clientupdate client_nickname` is not echoed back either, so
+    /// the state book keeps the name we connected with.
+    self_nickname: Option<String>,
+    /// Local override for our own away state (flag, message).
+    self_away: Option<(bool, Option<String>)>,
+    /// Changes to our own nickname or away state awaiting the server's
+    /// verdict: return code -> what to restore if it is refused.
+    pending_self_updates: HashMap<u16, PendingSelfUpdate>,
     /// Pending file list requests: return code -> request state
     pending_file_lists: HashMap<u16, PendingFileList>,
     /// Pending permoverview requests: return code -> request state
@@ -468,6 +506,10 @@ pub struct Client {
     /// semantics: whispering and channel talk are mutually exclusive).
     whisper_clients: Vec<u16>,
     whisper_channels: Vec<u64>,
+    /// Server groups that should hear the whisper. A group is one target: the
+    /// packet names the group and the server resolves its members, so clients
+    /// that join the group later are covered without re-sending the target set.
+    whisper_groups: Vec<u64>,
     /// Low-latency audio sink: when set, every received voice frame is
     /// delivered synchronously on the pump thread (sender id, sender packet
     /// sequence, payload, whisper flag) instead of being emitted
@@ -525,11 +567,15 @@ impl Client {
             pending_file_infos: HashMap::new(),
             pending_file_info_queries: HashMap::new(),
             self_input_muted: None,
+            self_nickname: None,
+            self_away: None,
+            pending_self_updates: HashMap::new(),
             pending_file_lists: HashMap::new(),
             pending_perm_overviews: HashMap::new(),
             pending_stream_items: VecDeque::new(),
             whisper_clients: Vec::new(),
             whisper_channels: Vec::new(),
+            whisper_groups: Vec::new(),
             audio_sink: None,
             users_snapshot: None,
             channels_snapshot: None,
@@ -896,6 +942,8 @@ impl Client {
         self.state = ConnectionState::Connected;
         self.reconnect_started = None;
         self.reconnect_stalled_reported = false;
+        // Verdicts on changes sent before the disconnect will never arrive.
+        self.pending_self_updates.clear();
 
         if let Err(e) = self.subscribe_all_channels() {
             warn!("Reconnect: failed to resubscribe channels: {}", e);
@@ -911,10 +959,28 @@ impl Client {
                 warn!("Reconnect: failed to restore input mute: {}", e);
             }
         }
+        // A reconnect logs us in again, which resets whatever we changed with
+        // `clientupdate`: the temporary nickname and the away state are ours
+        // to send again.
+        if let Some(nickname) = self.self_nickname.clone() {
+            if let Err(e) = self.set_nickname(&nickname) {
+                warn!("Reconnect: failed to restore nickname: {}", e);
+            }
+        }
+        if let Some((away, message)) = self.self_away.clone() {
+            if let Err(e) = self.set_away(away, message.as_deref()) {
+                warn!("Reconnect: failed to restore away state: {}", e);
+            }
+        }
+        // The state book may have been rebuilt as well.
+        self.request_group_lists();
 
-        // Client/channel ids from the previous session are invalid.
+        // Client/channel ids from the previous session are invalid. Whether
+        // we are still whispering is the embedder's call: it re-applies the
+        // targets it wants once it sees `Reconnected`.
         self.whisper_clients.clear();
         self.whisper_channels.clear();
+        self.whisper_groups.clear();
 
         let event = Event::Reconnected {
             server_name: self.server_state.server.name.clone(),
@@ -1007,6 +1073,10 @@ impl Client {
         if let Err(e) = self.send_server_variables() {
             warn!("Failed to request server variables: {}", e);
         }
+
+        // Ask for the server and channel group lists as well, so the group
+        // ids the member list carries can be named.
+        self.request_group_lists();
 
         // Emit connected event
         let _ = self.event_tx.send(Event::Connected {
@@ -2004,6 +2074,18 @@ impl Client {
                         .as_ref()
                         .and_then(|code| code.parse::<u16>().ok());
 
+                    // The server has answered a change to our own nickname or
+                    // away state. A refusal takes the change back, because the
+                    // state book already shows the new value. The error itself
+                    // still goes out below, so the embedder can report it.
+                    if let Some(key) = return_code {
+                        if let Some(pending) = self.pending_self_updates.remove(&key) {
+                            if error_id != 0 {
+                                self.revert_self_update(pending);
+                            }
+                        }
+                    }
+
                     // "database empty result" (1281): empty directory instead
                     // of FileListFinished.
                     if part.id == TsError::DatabaseEmptyResult {
@@ -2249,15 +2331,31 @@ impl Client {
         for user in &mut users {
             user.is_talking = self.talking_users.contains_key(&user.id);
         }
-        // Apply local mute override for self — tsclientlib's state book
-        // doesn't reflect our clientupdate, so any re-read from it will
-        // have stale input_muted. We always apply our known state.
-        if let (Some(client_id), Some(muted)) = (self.client_id, self.self_input_muted) {
+        // Apply our own non-echoed state over the entry for self.
+        if let Some(client_id) = self.client_id {
             if let Some(user) = users.iter_mut().find(|u| u.id == client_id) {
-                user.is_input_muted = muted;
+                self.apply_self_overrides(user);
             }
         }
         users
+    }
+
+    /// Write our own `clientupdate` state over our member list entry.
+    ///
+    /// The server does not echo a `clientupdate` back to its author, so any
+    /// re-read from tsclientlib's state book carries the input mute, nickname
+    /// and away state we connected with. Our last known values win.
+    fn apply_self_overrides(&self, user: &mut User) {
+        if let Some(muted) = self.self_input_muted {
+            user.is_input_muted = muted;
+        }
+        if let Some(nickname) = &self.self_nickname {
+            user.nickname = nickname.clone();
+        }
+        if let Some((away, message)) = &self.self_away {
+            user.is_away = *away;
+            user.away_message = if *away { message.clone() } else { None };
+        }
     }
 
     /// Drop cached snapshots after a state mutation.
@@ -2336,10 +2434,10 @@ impl Client {
         for user in &mut users {
             user.is_talking = self.talking_users.contains_key(&user.id);
         }
-        // Apply local mute override (same as users())
-        if let (Some(client_id), Some(muted)) = (self.client_id, self.self_input_muted) {
+        // Apply our own overrides (same as users())
+        if let Some(client_id) = self.client_id {
             if let Some(user) = users.iter_mut().find(|u| u.id == client_id) {
-                user.is_input_muted = muted;
+                self.apply_self_overrides(user);
             }
         }
         users
@@ -2722,6 +2820,11 @@ impl Client {
     }
 
     /// Send audio data
+    ///
+    /// With whisper targets set (see [`Self::set_whisper_targets`] and
+    /// [`Self::set_whisper_groups`]) the frame goes to those targets instead
+    /// of the channel: explicit targets share one packet, every server group
+    /// gets a packet of its own.
     pub fn send_audio(&mut self, data: &[u8], codec: AudioCodec) -> Result<()> {
         validate_audio_payload(data.len())?;
         validate_whisper_targets(&self.whisper_clients, &self.whisper_channels)?;
@@ -2736,27 +2839,48 @@ impl Client {
             return Err(Error::Internal("Cannot send audio".to_string()));
         }
 
-        // Whisper mode: route to the explicit target set instead of the channel
-        let audio_data = if !self.whisper_clients.is_empty() || !self.whisper_channels.is_empty() {
-            AudioData::C2SWhisper {
-                id: self.audio_sequence,
-                codec: audio_codec_to_codec_type(codec),
-                channels: self.whisper_channels.clone(),
-                clients: self.whisper_clients.clone(),
-                data,
-            }
-        } else {
-            AudioData::C2S {
-                id: self.audio_sequence,
-                codec: audio_codec_to_codec_type(codec),
-                data,
-            }
-        };
-        self.audio_sequence = self.audio_sequence.wrapping_add(1);
+        let whisper_active = !self.whisper_clients.is_empty()
+            || !self.whisper_channels.is_empty()
+            || !self.whisper_groups.is_empty();
+        let routes = plan_audio_routes(
+            whisper_active,
+            &self.whisper_clients,
+            &self.whisper_channels,
+            &self.whisper_groups,
+        );
 
-        let packet = OutAudio::new(&audio_data);
-        con.send_audio(packet)
-            .map_err(|e| Error::Internal(e.to_string()))?;
+        // One frame, one sequence number: the packets differ only in routing.
+        let sequence = self.audio_sequence;
+        self.audio_sequence = self.audio_sequence.wrapping_add(1);
+        let codec_type = audio_codec_to_codec_type(codec);
+
+        for route in routes {
+            let audio_data = match route {
+                AudioRoute::Channel => AudioData::C2S {
+                    id: sequence,
+                    codec: codec_type,
+                    data,
+                },
+                AudioRoute::TargetList { clients, channels } => AudioData::C2SWhisper {
+                    id: sequence,
+                    codec: codec_type,
+                    channels,
+                    clients,
+                    data,
+                },
+                AudioRoute::ServerGroup(group) => AudioData::C2SWhisperNew {
+                    id: sequence,
+                    codec: codec_type,
+                    whisper_type: GROUP_WHISPER_TYPE_SERVER_GROUP,
+                    target: GROUP_WHISPER_TARGET_ALL_CHANNELS,
+                    target_id: group,
+                    data,
+                },
+            };
+            let packet = OutAudio::new(&audio_data);
+            con.send_audio(packet)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+        }
 
         Ok(())
     }
@@ -2779,6 +2903,29 @@ impl Client {
             );
         }
         Ok(())
+    }
+
+    /// Set the server groups voice is whispered to.
+    ///
+    /// A group is one target: the packet names the group and the server
+    /// resolves its members, so it keeps working as the membership changes.
+    /// Combined with the targets of [`Self::set_whisper_targets`]; an empty
+    /// list removes the group targets. The embedder has to set it again after
+    /// a reconnect: the whisper is cleared then, like every whisper target.
+    pub fn set_whisper_groups(&mut self, groups: Vec<u64>) -> Result<()> {
+        validate_whisper_groups(&groups)?;
+        if groups.is_empty() {
+            debug!("Whisper group targets cleared");
+        } else {
+            debug!("Whisper group targets: {:?}", groups);
+        }
+        self.whisper_groups = groups;
+        Ok(())
+    }
+
+    /// The server groups voice is currently whispered to.
+    pub fn whisper_groups(&self) -> &[u64] {
+        &self.whisper_groups
     }
 
     /// Send a voice packet using the TS6/NEWPROTOCOL group-whisper form.
@@ -3439,6 +3586,254 @@ impl Client {
 
         Ok(())
     }
+
+    /// Our own entry in the member list.
+    fn self_user(&self) -> Option<&User> {
+        self.server_state.users.get(&self.client_id?)
+    }
+
+    fn self_user_mut(&mut self) -> Option<&mut User> {
+        let client_id = self.client_id?;
+        self.server_state.users.get_mut(&client_id)
+    }
+
+    /// Send a `clientupdate` about ourselves and return the code the server's
+    /// verdict on it comes back under.
+    fn send_self_update(&mut self, write_args: impl FnOnce(&mut OutCommand)) -> Result<u16> {
+        self.ensure_connected()?;
+        let con = self
+            .connection
+            .as_mut()
+            .ok_or(ConnectionError::NotConnected)?;
+
+        let mut cmd = OutCommand::new(
+            Direction::C2S,
+            Flags::empty(),
+            PacketType::Command,
+            "clientupdate",
+        );
+        write_args(&mut cmd);
+        let handle = cmd
+            .send_with_result(con)
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(handle.0)
+    }
+
+    /// Keep a sent change until the server answers. An older unanswered
+    /// change of the same kind is dropped: this one supersedes it.
+    fn track_self_update(&mut self, key: u16, pending: PendingSelfUpdate) {
+        self.pending_self_updates
+            .retain(|_, kept| std::mem::discriminant(kept) != std::mem::discriminant(&pending));
+        self.pending_self_updates.insert(key, pending);
+    }
+
+    /// Take back a refused change to our own nickname or away state, unless a
+    /// newer change has replaced it in the meantime.
+    fn revert_self_update(&mut self, pending: PendingSelfUpdate) {
+        let Some(client_id) = self.client_id else {
+            return;
+        };
+        match pending {
+            PendingSelfUpdate::Nickname {
+                attempted,
+                previous,
+            } => {
+                if self.self_nickname.as_deref() != Some(attempted.as_str()) {
+                    return;
+                }
+                warn!("Nickname {attempted:?} was refused, back to {previous:?}");
+                self.self_nickname = Some(previous.clone());
+                if let Some(user) = self.server_state.users.get_mut(&client_id) {
+                    user.nickname = previous;
+                }
+            }
+            PendingSelfUpdate::Away { attempted, previous } => {
+                if self.self_away.as_ref() != Some(&attempted) {
+                    return;
+                }
+                warn!("Away state {attempted:?} was refused, back to {previous:?}");
+                self.self_away = Some(previous.clone());
+                if let Some(user) = self.server_state.users.get_mut(&client_id) {
+                    user.is_away = previous.0;
+                    user.away_message = previous.1;
+                }
+            }
+        }
+        self.invalidate_snapshots();
+    }
+
+    /// Set our own away state (`clientupdate client_away`, with an optional
+    /// `client_away_message`).
+    ///
+    /// Away is a status flag only: voice and text keep working, the server
+    /// just tells everybody else that we are away, and why. `away = false`
+    /// clears both. The member list follows at once; if the server refuses
+    /// the change, the previous state is restored and the refusal is reported
+    /// as an `Event::CommandError`.
+    pub fn set_away(&mut self, away: bool, message: Option<&str>) -> Result<()> {
+        let message = normalize_away_message(away, message);
+        let flag: u32 = if away { 1 } else { 0 };
+        let handle = self.send_self_update(|cmd| {
+            cmd.write_arg("client_away", &flag);
+            if let Some(message) = &message {
+                cmd.write_arg("client_away_message", message);
+            }
+        })?;
+        info!(
+            "Sent clientupdate client_away={} message={:?}",
+            away, message
+        );
+
+        let next = (away, message.clone());
+        let previous = self
+            .self_user()
+            .map(|user| (user.is_away, user.away_message.clone()))
+            .or_else(|| self.self_away.clone())
+            .unwrap_or((false, None));
+        self.self_away = Some(next.clone());
+        if let Some(user) = self.self_user_mut() {
+            user.is_away = away;
+            user.away_message = message;
+        }
+        self.track_self_update(
+            handle,
+            PendingSelfUpdate::Away {
+                attempted: next,
+                previous,
+            },
+        );
+        self.invalidate_snapshots();
+
+        Ok(())
+    }
+
+    /// Change our nickname for this session (`clientupdate client_nickname`).
+    ///
+    /// The nickname lives on the server only until the connection ends: the
+    /// identity file and the next connect are untouched. The member list
+    /// shows the new name at once; if the server refuses it (already in use,
+    /// not allowed), the previous name is restored and the refusal is
+    /// reported as an `Event::CommandError`.
+    pub fn set_nickname(&mut self, nickname: &str) -> Result<()> {
+        let nickname = nickname.trim();
+        if nickname.is_empty() {
+            return Err(Error::InvalidArgument(
+                "nickname must not be empty".to_string(),
+            ));
+        }
+        let value = nickname.to_string();
+        let handle = self.send_self_update(|cmd| {
+            cmd.write_arg("client_nickname", &value);
+        })?;
+        info!("Sent clientupdate client_nickname={}", nickname);
+
+        let previous = self
+            .self_user()
+            .map(|user| user.nickname.clone())
+            .or_else(|| self.self_nickname.clone())
+            .unwrap_or_else(|| self.config.nickname.clone());
+        self.self_nickname = Some(nickname.to_string());
+        if let Some(user) = self.self_user_mut() {
+            user.nickname = nickname.to_string();
+        }
+        self.track_self_update(
+            handle,
+            PendingSelfUpdate::Nickname {
+                attempted: nickname.to_string(),
+                previous,
+            },
+        );
+        self.invalidate_snapshots();
+
+        Ok(())
+    }
+
+    /// Ask the server for its server and channel group lists.
+    ///
+    /// Sent on connect. The lists only put names on the group ids the member
+    /// list carries, so a failure is logged rather than returned.
+    fn request_group_lists(&mut self) {
+        if let Err(e) = self.request_server_group_list() {
+            warn!("Failed to request server group list: {}", e);
+        }
+        if let Err(e) = self.request_channel_group_list() {
+            warn!("Failed to request channel group list: {}", e);
+        }
+    }
+
+    /// Ask the server for its server group list (`servergrouplist`).
+    ///
+    /// The answer lands in the state book; read it with
+    /// [`Self::list_server_groups`].
+    pub fn request_server_group_list(&mut self) -> Result<()> {
+        self.send_raw_command("servergrouplist", &[])
+    }
+
+    /// Ask the server for its channel group list (`channelgrouplist`).
+    ///
+    /// The answer lands in the state book; read it with
+    /// [`Self::list_channel_groups`].
+    pub fn request_channel_group_list(&mut self) -> Result<()> {
+        self.send_raw_command("channelgrouplist", &[])
+    }
+
+    /// The server's server groups, sorted by id.
+    ///
+    /// Empty until the server has answered the `servergrouplist` request sent
+    /// on connect. The member list only carries group ids; the names come
+    /// from here.
+    pub fn list_server_groups(&self) -> Vec<GroupSummary> {
+        self.groups_from_book(|book| {
+            book.server_groups
+                .iter()
+                .map(|(id, group)| GroupSummary {
+                    id: id.0,
+                    name: group.name.clone(),
+                    icon_id: group.icon.0 as i64,
+                })
+                .collect()
+        })
+    }
+
+    /// The server's channel groups, sorted by id. Requested and read like the
+    /// server groups; a member's channel group is only an id as well.
+    pub fn list_channel_groups(&self) -> Vec<GroupSummary> {
+        self.groups_from_book(|book| {
+            book.channel_groups
+                .iter()
+                .map(|(id, group)| GroupSummary {
+                    id: id.0,
+                    name: group.name.clone(),
+                    icon_id: group.icon.0 as i64,
+                })
+                .collect()
+        })
+    }
+
+    /// Read groups out of the state book, sorted by id.
+    fn groups_from_book(
+        &self,
+        collect: impl FnOnce(&tsclientlib::data::Connection) -> Vec<GroupSummary>,
+    ) -> Vec<GroupSummary> {
+        let Some(con) = self.connection.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(book) = con.get_state() else {
+            return Vec::new();
+        };
+        let mut groups = collect(book);
+        groups.sort_unstable_by_key(|group| group.id);
+        groups
+    }
+}
+
+/// A server or channel group, as far as the member list needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub id: u64,
+    pub name: String,
+    /// Icon id as the server reports it; `0` when the group has none.
+    pub icon_id: i64,
 }
 
 /// Convert tsclientlib CodecType to our AudioCodec
@@ -3463,6 +3858,78 @@ fn audio_codec_to_codec_type(codec: AudioCodec) -> CodecType {
         AudioCodec::OpusVoice => CodecType::OpusVoice,
         AudioCodec::OpusMusic => CodecType::OpusMusic,
     }
+}
+
+/// `GroupWhisperType::ServerGroup`: the target id names a server group whose
+/// members should hear the packet (ts3protocol.md, section 1.8.2.1).
+const GROUP_WHISPER_TYPE_SERVER_GROUP: u8 = 0;
+
+/// `GroupWhisperTarget::AllChannels`: the group is addressed wherever its
+/// members are, with no channel restriction.
+const GROUP_WHISPER_TARGET_ALL_CHANNELS: u8 = 0;
+
+/// How one captured audio frame reaches its listeners.
+///
+/// A whisper set can mix explicit targets with server groups, and the two use
+/// different packets: the list carries clients and channels, while a group
+/// needs a `VoiceWhisper` packet with the `Newprotocol` flag, which can name
+/// one group. One frame can therefore become several packets.
+#[derive(Debug, PartialEq, Eq)]
+enum AudioRoute {
+    /// Normal channel talk.
+    Channel,
+    /// Whisper to an explicit client/channel list (`C2SWhisper`).
+    TargetList { clients: Vec<u16>, channels: Vec<u64> },
+    /// Whisper to every member of a server group (`C2SWhisperNew`).
+    ServerGroup(u64),
+}
+
+/// The packets one captured audio frame has to be sent as.
+///
+/// `Channel` is returned only when whispering is off, so a configured whisper
+/// never leaks into the channel. Should whispering be on with nothing
+/// addressable, the frame is aimed at client 0 — the server's virtual client,
+/// which drops it — instead of going out as a whisper with an empty target
+/// list.
+fn plan_audio_routes(
+    whisper_active: bool,
+    clients: &[u16],
+    channels: &[u64],
+    groups: &[u64],
+) -> Vec<AudioRoute> {
+    if !whisper_active {
+        return vec![AudioRoute::Channel];
+    }
+
+    let mut routes = Vec::new();
+    if !clients.is_empty() || !channels.is_empty() {
+        routes.push(AudioRoute::TargetList {
+            clients: clients.to_vec(),
+            channels: channels.to_vec(),
+        });
+    }
+    routes.extend(groups.iter().copied().map(AudioRoute::ServerGroup));
+
+    if routes.is_empty() {
+        routes.push(AudioRoute::TargetList {
+            clients: vec![0],
+            channels: Vec::new(),
+        });
+    }
+    routes
+}
+
+/// Away messages are optional and typed by the user: trim what the embedder
+/// sends, treat a blank one as "no message", and never attach one to the
+/// online state.
+fn normalize_away_message(away: bool, message: Option<&str>) -> Option<String> {
+    if !away {
+        return None;
+    }
+    message
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string)
 }
 
 /// Convert an event invoker into a user snapshot, preferring the live state.
@@ -4040,7 +4507,7 @@ mod validation_tests {
         assert!(client.talk_deadlines.is_empty());
     }
 
-    fn disconnected_client() -> Client {
+    pub(super) fn disconnected_client() -> Client {
         let config = ClientConfig::builder()
             .address("localhost:9987")
             .identity(crate::identity::Identity::create().unwrap())
@@ -4066,11 +4533,15 @@ mod validation_tests {
             pending_file_infos: HashMap::new(),
             pending_file_info_queries: HashMap::new(),
             self_input_muted: None,
+            self_nickname: None,
+            self_away: None,
+            pending_self_updates: HashMap::new(),
             pending_file_lists: HashMap::new(),
             pending_perm_overviews: HashMap::new(),
             pending_stream_items: VecDeque::new(),
             whisper_clients: Vec::new(),
             whisper_channels: Vec::new(),
+            whisper_groups: Vec::new(),
             audio_sink: None,
             users_snapshot: None,
             channels_snapshot: None,
@@ -4228,5 +4699,316 @@ mod validation_tests {
         reader.read_to_end(&mut uploaded).await.unwrap();
         assert_eq!(uploaded, b"world");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod self_state_tests {
+    use super::*;
+
+    /// A disconnected client that already knows itself as member 7.
+    fn client_with_self() -> Client {
+        let mut client = super::validation_tests::disconnected_client();
+        client.client_id = Some(7);
+        client.server_state.users.insert(
+            7,
+            User {
+                id: 7,
+                nickname: "connected-as".to_string(),
+                ..User::default()
+            },
+        );
+        client
+    }
+
+    /// Our own entry as the member list shows it, snapshot path included.
+    fn self_in_member_list(client: &mut Client) -> User {
+        client
+            .users()
+            .iter()
+            .find(|user| user.id == 7)
+            .cloned()
+            .expect("self is in the member list")
+    }
+
+    #[test]
+    fn member_list_shows_our_own_updates_not_the_connect_time_values() {
+        let mut client = client_with_self();
+        client.self_nickname = Some("renamed".to_string());
+        client.self_away = Some((true, Some("lunch".to_string())));
+        client.self_input_muted = Some(true);
+
+        let me = self_in_member_list(&mut client);
+        assert_eq!(me.nickname, "renamed");
+        assert!(me.is_away);
+        assert_eq!(me.away_message.as_deref(), Some("lunch"));
+        assert!(me.is_input_muted);
+    }
+
+    #[test]
+    fn going_online_clears_the_away_message_in_the_member_list() {
+        let mut client = client_with_self();
+        client.self_away = Some((false, Some("stale".to_string())));
+
+        let me = self_in_member_list(&mut client);
+        assert!(!me.is_away);
+        assert_eq!(me.away_message, None);
+    }
+
+    #[test]
+    fn overrides_leave_other_members_alone() {
+        let mut client = client_with_self();
+        client.server_state.users.insert(
+            8,
+            User {
+                id: 8,
+                nickname: "other".to_string(),
+                ..User::default()
+            },
+        );
+        client.self_nickname = Some("renamed".to_string());
+
+        let other = client.user(8).unwrap();
+        assert_eq!(other.nickname, "other");
+    }
+
+    #[test]
+    fn refused_nickname_goes_back_to_the_previous_one() {
+        let mut client = client_with_self();
+        client.self_nickname = Some("renamed".to_string());
+        client.server_state.users.get_mut(&7).unwrap().nickname = "renamed".to_string();
+        let before = client.view_revision();
+
+        client.revert_self_update(PendingSelfUpdate::Nickname {
+            attempted: "renamed".to_string(),
+            previous: "connected-as".to_string(),
+        });
+
+        assert_eq!(self_in_member_list(&mut client).nickname, "connected-as");
+        assert!(
+            client.view_revision > before,
+            "the member list changed and has to be re-read"
+        );
+    }
+
+    #[test]
+    fn refusal_of_a_superseded_nickname_is_ignored() {
+        let mut client = client_with_self();
+        client.self_nickname = Some("newer".to_string());
+
+        client.revert_self_update(PendingSelfUpdate::Nickname {
+            attempted: "older".to_string(),
+            previous: "connected-as".to_string(),
+        });
+
+        assert_eq!(self_in_member_list(&mut client).nickname, "newer");
+    }
+
+    #[test]
+    fn refused_away_state_goes_back_to_the_previous_one() {
+        let mut client = client_with_self();
+        client.self_away = Some((true, Some("lunch".to_string())));
+
+        client.revert_self_update(PendingSelfUpdate::Away {
+            attempted: (true, Some("lunch".to_string())),
+            previous: (false, None),
+        });
+
+        let me = self_in_member_list(&mut client);
+        assert!(!me.is_away);
+        assert_eq!(me.away_message, None);
+    }
+
+    #[test]
+    fn newer_change_of_the_same_kind_replaces_the_older_pending_one() {
+        let mut client = client_with_self();
+        client.track_self_update(
+            1,
+            PendingSelfUpdate::Nickname {
+                attempted: "first".to_string(),
+                previous: "connected-as".to_string(),
+            },
+        );
+        client.track_self_update(
+            2,
+            PendingSelfUpdate::Away {
+                attempted: (true, None),
+                previous: (false, None),
+            },
+        );
+        client.track_self_update(
+            3,
+            PendingSelfUpdate::Nickname {
+                attempted: "second".to_string(),
+                previous: "first".to_string(),
+            },
+        );
+
+        let mut keys: Vec<u16> = client.pending_self_updates.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![2, 3]);
+    }
+
+    #[test]
+    fn empty_nickname_is_refused_before_anything_is_sent() {
+        let mut client = client_with_self();
+
+        assert!(matches!(
+            client.set_nickname("   "),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(self_in_member_list(&mut client).nickname, "connected-as");
+        assert!(client.self_nickname.is_none());
+    }
+
+    #[test]
+    fn self_updates_need_a_connection() {
+        let mut client = client_with_self();
+
+        assert!(matches!(
+            client.set_nickname("renamed"),
+            Err(Error::Connection(ConnectionError::NotConnected))
+        ));
+        assert!(client.set_away(true, Some("lunch")).is_err());
+
+        let me = self_in_member_list(&mut client);
+        assert_eq!(me.nickname, "connected-as");
+        assert!(!me.is_away);
+        assert!(client.self_nickname.is_none() && client.self_away.is_none());
+    }
+}
+
+#[cfg(test)]
+mod away_message_tests {
+    use super::normalize_away_message;
+
+    #[test]
+    fn online_status_never_carries_a_message() {
+        // Going back online must clear the message, even if the embedder
+        // still holds the text it sent a minute ago.
+        assert_eq!(normalize_away_message(false, Some("lunch")), None);
+        assert_eq!(normalize_away_message(false, None), None);
+    }
+
+    #[test]
+    fn away_message_is_trimmed() {
+        assert_eq!(
+            normalize_away_message(true, Some("  in a meeting  ")),
+            Some("in a meeting".to_string())
+        );
+    }
+
+    #[test]
+    fn blank_away_message_means_no_message() {
+        assert_eq!(normalize_away_message(true, Some("   ")), None);
+        assert_eq!(normalize_away_message(true, Some("")), None);
+        assert_eq!(normalize_away_message(true, None), None);
+    }
+}
+
+#[cfg(test)]
+mod whisper_route_tests {
+    use super::{
+        plan_audio_routes, validate_whisper_groups, AudioRoute,
+        GROUP_WHISPER_TARGET_ALL_CHANNELS, GROUP_WHISPER_TYPE_SERVER_GROUP, MAX_WHISPER_GROUPS,
+        Error,
+    };
+    use tsproto_packets::packets::{AudioData, CodecType, Flags, OutAudio, PacketType};
+
+    #[test]
+    fn channel_talk_is_a_single_channel_frame() {
+        assert_eq!(
+            plan_audio_routes(false, &[], &[], &[]),
+            vec![AudioRoute::Channel]
+        );
+        // Stale target lists must not whisper once whispering is off.
+        assert_eq!(
+            plan_audio_routes(false, &[3], &[7], &[6]),
+            vec![AudioRoute::Channel]
+        );
+    }
+
+    #[test]
+    fn explicit_targets_share_one_list_packet() {
+        assert_eq!(
+            plan_audio_routes(true, &[3, 7], &[42], &[]),
+            vec![AudioRoute::TargetList {
+                clients: vec![3, 7],
+                channels: vec![42],
+            }]
+        );
+    }
+
+    #[test]
+    fn each_server_group_gets_its_own_packet() {
+        assert_eq!(
+            plan_audio_routes(true, &[], &[], &[6, 8]),
+            vec![AudioRoute::ServerGroup(6), AudioRoute::ServerGroup(8)]
+        );
+    }
+
+    #[test]
+    fn groups_and_explicit_targets_are_sent_side_by_side() {
+        assert_eq!(
+            plan_audio_routes(true, &[3], &[], &[6]),
+            vec![
+                AudioRoute::TargetList {
+                    clients: vec![3],
+                    channels: vec![],
+                },
+                AudioRoute::ServerGroup(6),
+            ]
+        );
+    }
+
+    #[test]
+    fn whisper_with_nothing_addressable_targets_the_virtual_client() {
+        // Client 0 is the server's virtual client: the packet goes nowhere,
+        // which is the point.
+        assert_eq!(
+            plan_audio_routes(true, &[], &[], &[]),
+            vec![AudioRoute::TargetList {
+                clients: vec![0],
+                channels: vec![],
+            }]
+        );
+    }
+
+    /// Pins the group-whisper packet to the layout in ts3protocol.md 1.8.2.1:
+    /// `VId u16 | C u8 | TY u8 | TA u8 | U u64`, with the Newprotocol flag set.
+    #[test]
+    fn group_whisper_packet_matches_the_documented_layout() {
+        let data = AudioData::C2SWhisperNew {
+            id: 0x1234,
+            codec: CodecType::OpusVoice,
+            whisper_type: GROUP_WHISPER_TYPE_SERVER_GROUP,
+            target: GROUP_WHISPER_TARGET_ALL_CHANNELS,
+            target_id: 6,
+            data: &[9, 9],
+        };
+        let packet = OutAudio::new(&data);
+
+        assert_eq!(packet.header().packet_type(), PacketType::VoiceWhisper);
+        assert!(
+            packet.header().flags().contains(Flags::NEWPROTOCOL),
+            "group whisper is only understood with the Newprotocol flag"
+        );
+
+        let content = packet.content();
+        assert_eq!(&content[..2], &0x1234u16.to_be_bytes(), "voice packet id");
+        assert_eq!(content[2], 4, "codec id 4 = Opus Voice on the wire");
+        assert_eq!(content[3], GROUP_WHISPER_TYPE_SERVER_GROUP, "TY");
+        assert_eq!(content[4], GROUP_WHISPER_TARGET_ALL_CHANNELS, "TA");
+        assert_eq!(&content[5..13], &6u64.to_be_bytes(), "U = server group id");
+        assert_eq!(&content[13..], &[9, 9], "audio payload is passed through");
+    }
+
+    #[test]
+    fn whisper_groups_are_capped() {
+        assert!(validate_whisper_groups(&vec![1; MAX_WHISPER_GROUPS]).is_ok());
+        assert!(matches!(
+            validate_whisper_groups(&vec![1; MAX_WHISPER_GROUPS + 1]),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }
