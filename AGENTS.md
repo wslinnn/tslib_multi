@@ -95,6 +95,7 @@ arm64 与 x86_64 均已通过。
 - Android `cargo ndk` 失败时看清楚 `CARGO_EXIT`；不要只看 shell 退出码。
 - `tsclientlib` 的语音加密固定为开；TS6 文件时间、接收窗口 ACK/空洞、文件 `proto=1`、`capability_extensions` 是依赖层限制，不改 D 只能接受/绕行。
 - `send_with_result` 能拿到 `MessageHandle`，但等待结果需要独立事件泵；不要直接在当前 `Client` 上 await。
+- **带 `returncode` 命令的应答不走 `InMessage::CommandError`（2026-12-15，v0.2.4）**：tsclientlib 把带 `return_code` 的 CommandError 转成 `StreamItem::MessageResult(MessageHandle, Result<(), CommandError>)`，不再产生 `MessageEvent`。所有用 `send_with_result` 发出的命令（自己的状态修改、`ftgetfilelist`、`permoverview`、`ftgetfileinfo`），其成功与拒绝都只在 `process_stream_item` 的 `MessageResult` 分支里处理（`Client::message_result` → `command_refused`）；写在 `match msg { InMessage::CommandError .. }` 里的错误分支对它们**不可达**。新增带结果的命令时在 `command_refused` 里处理，别往 `InMessage::CommandError` 分支加。裁决里没有服务器原文，`CommandError.message` 是 `TsError` 的名称。
 - 文件下载默认内存上限 64 MiB、idle timeout 30 s、chunk 64 KiB；大文件不要静默截断。
 
 ## 5. 当前状态与计划

@@ -27,6 +27,7 @@ use tokio::io::{
 };
 use tsclientlib::prelude::*;
 use tsclientlib::{Connection as TsConnection, DisconnectOptions, InMessage, PacketStat, Reason, StreamItem, ClientId, ChannelId};
+use tsclientlib::{CommandError as TsCommandError, MessageHandle};
 use tsclientlib::MessageTarget as TsMessageTarget;
 use tsclientlib::data::{Client as TsClient, Channel as TsChannel};
 use tsclientlib::events::{Event as TsEvent, PropertyId};
@@ -493,6 +494,13 @@ pub struct Client {
     /// Changes to our own nickname or away state awaiting the server's
     /// verdict: return code -> what to restore if it is refused.
     pending_self_updates: HashMap<u16, PendingSelfUpdate>,
+    /// The nickname and the away state the server holds for us in this
+    /// connection: what it gave us at login, then the last change it
+    /// accepted. A refused change goes back to this rather than to whatever
+    /// the book showed a moment before it — that may have been a change the
+    /// server refused just as well.
+    accepted_nickname: Option<String>,
+    accepted_away: Option<(bool, Option<String>)>,
     /// Pending file list requests: return code -> request state
     pending_file_lists: HashMap<u16, PendingFileList>,
     /// Pending permoverview requests: return code -> request state
@@ -570,6 +578,8 @@ impl Client {
             self_nickname: None,
             self_away: None,
             pending_self_updates: HashMap::new(),
+            accepted_nickname: None,
+            accepted_away: None,
             pending_file_lists: HashMap::new(),
             pending_perm_overviews: HashMap::new(),
             pending_stream_items: VecDeque::new(),
@@ -942,8 +952,11 @@ impl Client {
         self.state = ConnectionState::Connected;
         self.reconnect_started = None;
         self.reconnect_stalled_reported = false;
-        // Verdicts on changes sent before the disconnect will never arrive.
+        // Verdicts on changes sent before the disconnect will never arrive,
+        // and the new connection has yet to accept any.
         self.pending_self_updates.clear();
+        self.accepted_nickname = None;
+        self.accepted_away = None;
 
         if let Err(e) = self.subscribe_all_channels() {
             warn!("Reconnect: failed to resubscribe channels: {}", e);
@@ -1418,6 +1431,14 @@ impl Client {
                 let _ = self.event_tx.send(event.clone());
                 vec![event]
             }
+            // The verdict on a command that was sent with a return code.
+            // tsclientlib turns the server's answer into this item rather
+            // than into a `MessageEvent`, so it never shows up among the
+            // `InMessage::CommandError`s. Dropping it, as the arm below used
+            // to, meant that a refused nickname or away state stayed as sent,
+            // that a refused file list could never be requested again, and
+            // that no error of a return-coded command was ever reported.
+            StreamItem::MessageResult(handle, result) => self.message_result(handle, result),
             other => {
                 debug!("Unhandled StreamItem variant: {:?}", std::mem::discriminant(&other));
                 Vec::new()
@@ -2062,122 +2083,25 @@ impl Client {
                 events
             }
             InMessage::CommandError(ref err) => {
+                // An error without a return code. One with a return code —
+                // the answer to `send_with_result` — is turned into a
+                // `StreamItem::MessageResult` by tsclientlib and never
+                // arrives here (see `message_result`).
                 for part in err.iter() {
                     debug!("CommandError: id={:?}, msg={}", part.id, part.message);
                 }
 
                 let mut events = Vec::new();
                 for part in err.iter() {
-                    let error_id = part.id as u32;
                     let return_code = part
                         .return_code
                         .as_ref()
                         .and_then(|code| code.parse::<u16>().ok());
-
-                    // The server has answered a change to our own nickname or
-                    // away state. A refusal takes the change back, because the
-                    // state book already shows the new value. The error itself
-                    // still goes out below, so the embedder can report it.
-                    if let Some(key) = return_code {
-                        if let Some(pending) = self.pending_self_updates.remove(&key) {
-                            if error_id != 0 {
-                                self.revert_self_update(pending);
-                            }
-                        }
-                    }
-
-                    // "database empty result" (1281): empty directory instead
-                    // of FileListFinished.
-                    if part.id == TsError::DatabaseEmptyResult {
-                        if let Some(key) = return_code {
-                            if let Some(pending) = self.pending_file_lists.remove(&key) {
-                                debug!(
-                                    "File list empty dir: channel={}, path={}",
-                                    pending.channel_id,
-                                    pending.path
-                                );
-                                let event = Event::FileListReceived {
-                                    channel_id: pending.channel_id,
-                                    path: pending.path,
-                                    files: pending.entries,
-                                };
-                                let _ = self.event_tx.send(event.clone());
-                                events.push(event);
-                            }
-                        }
-                    }
-
-                    // Failed permoverview: the result is unknown, not "denied".
-                    // Only resolve the request this error belongs to.
-                    if error_id != 0 {
-                        if let Some(key) = return_code {
-                            if let Some(pending) = self.pending_perm_overviews.remove(&key) {
-                                debug!(
-                                    "permoverview failed for channel {}, hints unknown",
-                                    pending.channel_id
-                                );
-                                self.mark_view_state_dirty();
-                                let hints = PermissionHints::UNKNOWN;
-                                if let Some(ch) =
-                                    self.server_state.channels.get_mut(&pending.channel_id)
-                                {
-                                    ch.permission_hints = hints.bits;
-                                    ch.permission_hints_known = hints.known;
-                                }
-                                let event = Event::ChannelPermissionsUpdated {
-                                    channel_id: pending.channel_id,
-                                    permission_hints: hints.bits,
-                                    known: hints.known,
-                                };
-                                let _ = self.event_tx.send(event.clone());
-                                events.push(event);
-                            }
-                        }
-
-                        // Failed upload verification. The transfer itself
-                        // already completed, so only missing browse permission
-                        // (2568) is tolerated; other server errors mean the
-                        // file could not be confirmed.
-                        let mut verification_handled = false;
-                        if let Some(key) = return_code {
-                            if let Some(pending) = self.pending_file_infos.remove(&key) {
-                                verification_handled = true;
-                                if error_id == 2568 {
-                                    warn!(
-                                        "Upload verification skipped for {}: no file browse permission",
-                                        pending.path
-                                    );
-                                    let event = Event::FileUploaded {
-                                        channel_id: pending.channel_id,
-                                        path: pending.path,
-                                    };
-                                    let _ = self.event_tx.send(event.clone());
-                                    events.push(event);
-                                } else {
-                                    let error = Error::server(error_id, part.message.clone());
-                                    warn!(
-                                        "Upload verification failed for {}: {}",
-                                        pending.path, error
-                                    );
-                                    let event = Event::FileTransferFailed {
-                                        path: pending.path,
-                                        error: error.to_string(),
-                                    };
-                                    let _ = self.event_tx.send(event.clone());
-                                    events.push(event);
-                                }
-                            }
-                        }
-
-                        if !verification_handled {
-                            let event = Event::CommandError {
-                                error_id,
-                                message: part.message.clone(),
-                            };
-                            let _ = self.event_tx.send(event.clone());
-                            events.push(event);
-                        }
-                    }
+                    events.extend(self.command_refused(
+                        part.id as u32,
+                        part.message.clone(),
+                        return_code,
+                    ));
                 }
                 events
             }
@@ -3597,6 +3521,179 @@ impl Client {
         self.server_state.users.get_mut(&client_id)
     }
 
+    /// The server's verdict on the command it knows as [handle]: the answer
+    /// to a command sent with a return code.
+    ///
+    /// tsclientlib hands these verdicts over as a `StreamItem::MessageResult`
+    /// and not as an `InMessage::CommandError`, so they have to be looked for
+    /// here. An accepted change to our own state is settled, and becomes what
+    /// a later refused change goes back to.
+    fn message_result(
+        &mut self,
+        handle: MessageHandle,
+        result: std::result::Result<(), TsCommandError>,
+    ) -> Vec<Event> {
+        match result {
+            Ok(()) => {
+                // What the other return-coded commands wait for — file lists,
+                // permission overviews — arrives as events of its own.
+                if let Some(pending) = self.pending_self_updates.remove(&handle.0) {
+                    match pending {
+                        PendingSelfUpdate::Nickname { attempted, .. } => {
+                            self.accepted_nickname = Some(attempted);
+                        }
+                        PendingSelfUpdate::Away { attempted, .. } => {
+                            self.accepted_away = Some(attempted);
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Err(err) => {
+                debug!("Command refused: id={:?}, return_code={}", err.error, handle.0);
+                self.command_refused(err.error as u32, err.to_string(), Some(handle.0))
+            }
+        }
+    }
+
+    /// The server refused one of our commands: [error_id] with [message],
+    /// answering the command it knows as [return_code], when it had one.
+    ///
+    /// Whatever waited on that command is settled here — a change to our own
+    /// state is taken back, a file list, a permission overview or an upload
+    /// check is answered — and the refusal goes out as an `Event::CommandError`
+    /// unless something more specific answered for it.
+    ///
+    /// Both roads lead here: an error without a return code arrives as an
+    /// `InMessage::CommandError`, one with a return code as a
+    /// `StreamItem::MessageResult`.
+    fn command_refused(
+        &mut self,
+        error_id: u32,
+        message: String,
+        return_code: Option<u16>,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+
+        // The server has answered a change to our own nickname or away
+        // state. A refusal takes the change back, because the state book
+        // already shows the new value — unless a newer change of the same
+        // kind is still waiting for its own verdict: then the book is right
+        // to keep showing that one, and this refusal only says what the
+        // server did not take. The error itself still goes out below, so
+        // the embedder can report it.
+        if let Some(pending) = return_code.and_then(|key| self.pending_self_updates.remove(&key)) {
+            let kind = std::mem::discriminant(&pending);
+            let superseded = self
+                .pending_self_updates
+                .values()
+                .any(|kept| std::mem::discriminant(kept) == kind);
+            if error_id != 0 && !superseded {
+                self.revert_self_update(pending);
+            }
+        }
+
+        // Set once the refusal is answered in a way of its own: the embedder
+        // gets that answer instead of a generic `CommandError`.
+        let mut answered_specifically = false;
+
+        // "database empty result" (1281): empty directory instead
+        // of FileListFinished.
+        if error_id == TsError::DatabaseEmptyResult as u32 {
+            if let Some(pending) = return_code.and_then(|key| self.pending_file_lists.remove(&key)) {
+                debug!(
+                    "File list empty dir: channel={}, path={}",
+                    pending.channel_id,
+                    pending.path
+                );
+                let event = Event::FileListReceived {
+                    channel_id: pending.channel_id,
+                    path: pending.path,
+                    files: pending.entries,
+                };
+                let _ = self.event_tx.send(event.clone());
+                events.push(event);
+                // An empty directory is an answer, not a failure to report
+                answered_specifically = true;
+            }
+        } else if let Some(pending) = return_code.and_then(|key| self.pending_file_lists.remove(&key)) {
+            // Any other refusal ends the request without a list. Dropping it
+            // here is what lets the directory be listed again; left in place
+            // it would answer "already in flight" for the rest of the
+            // connection.
+            debug!(
+                "File list refused: channel={}, path={}, error={}",
+                pending.channel_id, pending.path, error_id
+            );
+        }
+
+        // Failed permoverview: the result is unknown, not "denied".
+        // Only resolve the request this error belongs to.
+        if error_id != 0 {
+            if let Some(pending) = return_code.and_then(|key| self.pending_perm_overviews.remove(&key)) {
+                debug!(
+                    "permoverview failed for channel {}, hints unknown",
+                    pending.channel_id
+                );
+                self.mark_view_state_dirty();
+                let hints = PermissionHints::UNKNOWN;
+                if let Some(ch) = self.server_state.channels.get_mut(&pending.channel_id) {
+                    ch.permission_hints = hints.bits;
+                    ch.permission_hints_known = hints.known;
+                }
+                let event = Event::ChannelPermissionsUpdated {
+                    channel_id: pending.channel_id,
+                    permission_hints: hints.bits,
+                    known: hints.known,
+                };
+                let _ = self.event_tx.send(event.clone());
+                events.push(event);
+            }
+
+            // Failed upload verification. The transfer itself
+            // already completed, so only missing browse permission
+            // (2568) is tolerated; other server errors mean the
+            // file could not be confirmed.
+            if let Some(pending) = return_code.and_then(|key| self.pending_file_infos.remove(&key)) {
+                answered_specifically = true;
+                if error_id == 2568 {
+                    warn!(
+                        "Upload verification skipped for {}: no file browse permission",
+                        pending.path
+                    );
+                    let event = Event::FileUploaded {
+                        channel_id: pending.channel_id,
+                        path: pending.path,
+                    };
+                    let _ = self.event_tx.send(event.clone());
+                    events.push(event);
+                } else {
+                    let error = Error::server(error_id, message.clone());
+                    warn!(
+                        "Upload verification failed for {}: {}",
+                        pending.path, error
+                    );
+                    let event = Event::FileTransferFailed {
+                        path: pending.path,
+                        error: error.to_string(),
+                    };
+                    let _ = self.event_tx.send(event.clone());
+                    events.push(event);
+                }
+            }
+
+            if !answered_specifically {
+                let event = Event::CommandError {
+                    error_id,
+                    message,
+                };
+                let _ = self.event_tx.send(event.clone());
+                events.push(event);
+            }
+        }
+        events
+    }
+
     /// Send a `clientupdate` about ourselves and return the code the server's
     /// verdict on it comes back under.
     fn send_self_update(&mut self, write_args: impl FnOnce(&mut OutCommand)) -> Result<u16> {
@@ -3619,16 +3716,20 @@ impl Client {
         Ok(handle.0)
     }
 
-    /// Keep a sent change until the server answers. An older unanswered
-    /// change of the same kind is dropped: this one supersedes it.
+    /// Keep a sent change until the server answers. A change sent while an
+    /// older one of the same kind is still unanswered is kept beside it, not
+    /// in its place: the older one's verdict still has to be counted when it
+    /// arrives, because it says what the server holds. Its refusal does no
+    /// harm on its own — a change that is no longer the latest of its kind is
+    /// not reverted (see [`Self::command_refused`]).
     fn track_self_update(&mut self, key: u16, pending: PendingSelfUpdate) {
-        self.pending_self_updates
-            .retain(|_, kept| std::mem::discriminant(kept) != std::mem::discriminant(&pending));
         self.pending_self_updates.insert(key, pending);
     }
 
     /// Take back a refused change to our own nickname or away state, unless a
-    /// newer change has replaced it in the meantime.
+    /// newer change has replaced it in the meantime. It goes back to what the
+    /// server accepted last in this connection; to the value from before the
+    /// change when the server has accepted none.
     fn revert_self_update(&mut self, pending: PendingSelfUpdate) {
         let Some(client_id) = self.client_id else {
             return;
@@ -3641,6 +3742,7 @@ impl Client {
                 if self.self_nickname.as_deref() != Some(attempted.as_str()) {
                     return;
                 }
+                let previous = self.accepted_nickname.clone().unwrap_or(previous);
                 warn!("Nickname {attempted:?} was refused, back to {previous:?}");
                 self.self_nickname = Some(previous.clone());
                 if let Some(user) = self.server_state.users.get_mut(&client_id) {
@@ -3651,6 +3753,7 @@ impl Client {
                 if self.self_away.as_ref() != Some(&attempted) {
                     return;
                 }
+                let previous = self.accepted_away.clone().unwrap_or(previous);
                 warn!("Away state {attempted:?} was refused, back to {previous:?}");
                 self.self_away = Some(previous.clone());
                 if let Some(user) = self.server_state.users.get_mut(&client_id) {
@@ -3690,6 +3793,11 @@ impl Client {
             .map(|user| (user.is_away, user.away_message.clone()))
             .or_else(|| self.self_away.clone())
             .unwrap_or((false, None));
+        // The first change of a connection starts from what the server gave
+        // us at login; that is what it holds until it accepts a change.
+        if self.accepted_away.is_none() {
+            self.accepted_away = Some(previous.clone());
+        }
         self.self_away = Some(next.clone());
         if let Some(user) = self.self_user_mut() {
             user.is_away = away;
@@ -3732,6 +3840,11 @@ impl Client {
             .map(|user| user.nickname.clone())
             .or_else(|| self.self_nickname.clone())
             .unwrap_or_else(|| self.config.nickname.clone());
+        // The first change of a connection starts from what the server gave
+        // us at login; that is what it holds until it accepts a change.
+        if self.accepted_nickname.is_none() {
+            self.accepted_nickname = Some(previous.clone());
+        }
         self.self_nickname = Some(nickname.to_string());
         if let Some(user) = self.self_user_mut() {
             user.nickname = nickname.to_string();
@@ -4536,6 +4649,8 @@ mod validation_tests {
             self_nickname: None,
             self_away: None,
             pending_self_updates: HashMap::new(),
+            accepted_nickname: None,
+            accepted_away: None,
             pending_file_lists: HashMap::new(),
             pending_perm_overviews: HashMap::new(),
             pending_stream_items: VecDeque::new(),
@@ -4820,7 +4935,7 @@ mod self_state_tests {
     }
 
     #[test]
-    fn newer_change_of_the_same_kind_replaces_the_older_pending_one() {
+    fn a_newer_change_of_the_same_kind_waits_beside_the_older_one() {
         let mut client = client_with_self();
         client.track_self_update(
             1,
@@ -4844,9 +4959,11 @@ mod self_state_tests {
             },
         );
 
+        // The older nickname change keeps its slot: its verdict still has to
+        // be counted when it comes
         let mut keys: Vec<u16> = client.pending_self_updates.keys().copied().collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec![2, 3]);
+        assert_eq!(keys, vec![1, 2, 3]);
     }
 
     #[test]
@@ -4875,6 +4992,223 @@ mod self_state_tests {
         assert_eq!(me.nickname, "connected-as");
         assert!(!me.is_away);
         assert!(client.self_nickname.is_none() && client.self_away.is_none());
+    }
+
+    /// The server's answer to a command it knows as [key].
+    fn verdict(key: u16) -> MessageHandle {
+        MessageHandle(key)
+    }
+
+    /// A refusal with [error], as tsclientlib hands over the answer to a
+    /// command that was sent with a return code.
+    fn refused(error: TsError) -> std::result::Result<(), TsCommandError> {
+        Err(TsCommandError {
+            error,
+            missing_permission: None,
+        })
+    }
+
+    /// Our row and the override as `set_nickname` leaves them after sending
+    /// [attempted] under [key]: the member list shows the new name at once,
+    /// and [previous] is what the server holds until it answers.
+    fn sent_nickname(client: &mut Client, key: u16, attempted: &str, previous: &str) {
+        if client.accepted_nickname.is_none() {
+            client.accepted_nickname = Some(previous.to_string());
+        }
+        client.self_nickname = Some(attempted.to_string());
+        client.server_state.users.get_mut(&7).unwrap().nickname = attempted.to_string();
+        client.track_self_update(
+            key,
+            PendingSelfUpdate::Nickname {
+                attempted: attempted.to_string(),
+                previous: previous.to_string(),
+            },
+        );
+    }
+
+    fn command_error_ids(events: &[Event]) -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::CommandError { error_id, .. } => Some(*error_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_accepted_change_is_settled_quietly() {
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 4, "renamed", "connected-as");
+
+        let events = client.message_result(verdict(4), Ok(()));
+
+        assert!(events.is_empty());
+        assert!(client.pending_self_updates.is_empty());
+        // Accepted, and remembered as what the server holds
+        assert_eq!(client.accepted_nickname.as_deref(), Some("renamed"));
+        assert_eq!(self_in_member_list(&mut client).nickname, "renamed");
+    }
+
+    #[test]
+    fn a_refused_change_goes_back_and_the_refusal_is_reported() {
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 5, "renamed", "connected-as");
+        let before = client.view_revision();
+
+        let events = client.message_result(verdict(5), refused(TsError::ClientNicknameInuse));
+
+        assert_eq!(self_in_member_list(&mut client).nickname, "connected-as");
+        assert!(
+            client.view_revision > before,
+            "the member list changed and has to be re-read"
+        );
+        assert!(client.pending_self_updates.is_empty());
+        assert_eq!(command_error_ids(&events), vec![0x0201]);
+        // The server still holds the name it gave us at login
+        assert_eq!(client.accepted_nickname.as_deref(), Some("connected-as"));
+    }
+
+    #[test]
+    fn a_refused_away_state_goes_back_too() {
+        let mut client = client_with_self();
+        client.accepted_away = Some((false, None));
+        client.self_away = Some((true, Some("lunch".to_string())));
+        client.track_self_update(
+            6,
+            PendingSelfUpdate::Away {
+                attempted: (true, Some("lunch".to_string())),
+                previous: (false, None),
+            },
+        );
+
+        let events = client.message_result(verdict(6), refused(TsError::PermissionsClientInsufficient));
+
+        let me = self_in_member_list(&mut client);
+        assert!(!me.is_away);
+        assert_eq!(me.away_message, None);
+        assert_eq!(command_error_ids(&events).len(), 1);
+    }
+
+    #[test]
+    fn of_two_changes_both_refused_the_first_does_not_touch_the_second() {
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 1, "first", "connected-as");
+        // Sent before the server answered the first one
+        sent_nickname(&mut client, 2, "second", "first");
+
+        let events = client.message_result(verdict(1), refused(TsError::ClientNicknameInuse));
+
+        // The refusal is reported, but "second" is still waiting for its own verdict
+        assert_eq!(command_error_ids(&events).len(), 1);
+        assert_eq!(self_in_member_list(&mut client).nickname, "second");
+    }
+
+    #[test]
+    fn of_two_changes_both_refused_the_second_lands_on_the_name_the_server_kept() {
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 1, "first", "connected-as");
+        sent_nickname(&mut client, 2, "second", "first");
+
+        client.message_result(verdict(1), refused(TsError::ClientNicknameInuse));
+        client.message_result(verdict(2), refused(TsError::ClientNicknameInuse));
+
+        // Not "first": the server refused that one just the same
+        assert_eq!(self_in_member_list(&mut client).nickname, "connected-as");
+        assert!(client.pending_self_updates.is_empty());
+    }
+
+    #[test]
+    fn a_change_refused_after_an_earlier_one_was_accepted_goes_back_to_that_one() {
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 1, "first", "connected-as");
+        sent_nickname(&mut client, 2, "second", "first");
+
+        // The server took "first" and refused "second"
+        client.message_result(verdict(1), Ok(()));
+        client.message_result(verdict(2), refused(TsError::ClientNicknameInuse));
+
+        assert_eq!(self_in_member_list(&mut client).nickname, "first");
+        assert_eq!(client.accepted_nickname.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_flooded_change_is_reported_as_flooding() {
+        // The embedder paces its commands on this error id
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 7, "renamed", "connected-as");
+
+        let events = client.message_result(verdict(7), refused(TsError::ClientIsFlooding));
+
+        assert_eq!(command_error_ids(&events), vec![0x020c]);
+        assert_eq!(self_in_member_list(&mut client).nickname, "connected-as");
+    }
+
+    #[test]
+    fn the_verdict_on_a_command_nobody_waits_for_is_only_reported() {
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 1, "renamed", "connected-as");
+
+        let events = client.message_result(verdict(99), refused(TsError::CommandNotFound));
+
+        assert_eq!(command_error_ids(&events), vec![0x0100]);
+        // Our own change is still waiting for its verdict
+        assert_eq!(client.pending_self_updates.len(), 1);
+        assert_eq!(self_in_member_list(&mut client).nickname, "renamed");
+        assert!(client.message_result(verdict(98), Ok(())).is_empty());
+    }
+
+    #[test]
+    fn an_empty_directory_answer_comes_as_an_empty_file_list() {
+        let mut client = client_with_self();
+        client.pending_file_lists.insert(
+            9,
+            PendingFileList {
+                channel_id: 3,
+                path: "/empty".to_string(),
+                entries: Vec::new(),
+            },
+        );
+
+        let events = client.message_result(verdict(9), refused(TsError::DatabaseEmptyResult));
+
+        assert!(client.pending_file_lists.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [Event::FileListReceived { channel_id: 3, path, files }]
+                if path == "/empty" && files.is_empty()
+        ));
+    }
+
+    #[test]
+    fn a_refused_file_list_can_be_requested_again() {
+        let mut client = client_with_self();
+        client.pending_file_lists.insert(
+            10,
+            PendingFileList {
+                channel_id: 3,
+                path: "/locked".to_string(),
+                entries: Vec::new(),
+            },
+        );
+
+        // Left in place, the same directory would answer "already in flight"
+        // for the rest of the connection
+        let events = client.message_result(verdict(10), refused(TsError::ChannelInvalidPassword));
+
+        assert!(client.pending_file_lists.is_empty());
+        assert_eq!(command_error_ids(&events), vec![0x030d]);
+    }
+
+    #[test]
+    fn an_error_without_a_return_code_is_reported_as_before() {
+        // A move into a password-protected channel is sent without a return
+        // code, so its refusal arrives as a plain CommandError
+        let mut client = client_with_self();
+
+        let events = client.command_refused(0x030d, "invalid channel password".to_string(), None);
+
+        assert_eq!(command_error_ids(&events), vec![0x030d]);
     }
 }
 

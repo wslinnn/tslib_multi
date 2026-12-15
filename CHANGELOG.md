@@ -3,6 +3,25 @@
 本项目在 `0.x` 期间遵循“minor 可包含破坏性变更、patch 不破坏”的原则。  
 公开 API 的旧/新对照与迁移片段见 [`docs/api-changes/`](docs/api-changes/README.md)。
 
+## [0.2.4] - 2026-12-15
+
+### Fixed
+
+- **带 `returncode` 的命令现在能收到服务器的裁决**。tsclientlib 把这类应答转成 `StreamItem::MessageResult`，不再作为 `InMessage::CommandError` 的 `MessageEvent` 出现；`process_stream_item` 此前没有这一分支，裁决被整体丢弃。受影响的是所有用 `send_with_result` 发出的命令：
+  - `set_nickname` / `set_away` 被拒绝时不再停留在被拒的值上，名册回退并发出 `CommandError`（0.2.3 文档承诺的行为，此前并未生效）；触发 524（flooding）时同样上报。
+  - `ftgetfilelist` 被拒绝时该请求从待定表移除，同一目录可以再次请求（此前待定项永不清除，之后一直返回 `InvalidArgument("file list request already in flight")`），并上报 `CommandError`；空目录（1281）仍只发空的 `FileListReceived`，不额外报错。
+  - `permoverview` 失败时发 `ChannelPermissionsUpdated`（权限未知）并上报；上传后的 `ftgetfileinfo` 校验失败按原设计发 `FileUploaded`（2568）或 `FileTransferFailed`。
+
+### Changed
+
+- 自己的昵称 / 离开状态：同类的未决修改不再互相取代，各自等待裁决；回退目标改为「服务器当前持有的值」（登录时的值，或本连接内最后一次被接受的修改）。连续两次被拒时回到服务器真正保留的名字；先接受后拒绝时回到被接受的那一个；被更新修改取代的旧修改被拒时不动名册，只上报错误。
+- 经 `MessageResult` 得到的 `CommandError.message` 是 `TsError` 的名称（tsclientlib 的应答里没有服务器原文），嵌入方应按 `error_id` 提示。
+
+### Notes
+
+- 没有签名变更，没有新增 JNI 符号。
+- 迁移说明见 [`docs/api-changes/v0.2.4.md`](docs/api-changes/v0.2.4.md)。
+
 ## [0.2.3] - 2026-12-14
 
 ### Added
