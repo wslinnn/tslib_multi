@@ -421,10 +421,18 @@ pub fn event_to_dict<'py>(py: Python<'py>, event: &tslib_core::events::Event) ->
             let _ = dict.set_item("channel_id", channel_id);
             let _ = dict.set_item("path", path.as_str());
         }
-        Event::CommandError { error_id, message } => {
+        Event::CommandError {
+            error_id,
+            message,
+            return_code,
+        } => {
             let _ = dict.set_item("type", "command_error");
             let _ = dict.set_item("error_id", error_id);
             let _ = dict.set_item("message", message.as_str());
+            // Only a command sent with a return code is answered with one
+            if let Some(code) = return_code {
+                let _ = dict.set_item("return_code", code);
+            }
         }
         Event::FileListReceived { channel_id, path, files } => {
             let _ = dict.set_item("type", "file_list_received");

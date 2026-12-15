@@ -502,9 +502,17 @@ pub fn create_java_event<'a>(
             put_string(env, &map, "files", &file_list_to_json(files));
             "file_list_received"
         }
-        Event::CommandError { error_id, message } => {
+        Event::CommandError {
+            error_id,
+            message,
+            return_code,
+        } => {
             put_int(env, &map, "error_id", *error_id as i32);
             put_string(env, &map, "message", message);
+            // Only a command sent with a return code is answered with one
+            if let Some(code) = return_code {
+                put_int(env, &map, "return_code", *code as i32);
+            }
             "command_error"
         }
         Event::ViewReady { revision } => {

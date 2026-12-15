@@ -12,6 +12,10 @@
   - `ftgetfilelist` 被拒绝时该请求从待定表移除，同一目录可以再次请求（此前待定项永不清除，之后一直返回 `InvalidArgument("file list request already in flight")`），并上报 `CommandError`；空目录（1281）仍只发空的 `FileListReceived`，不额外报错。
   - `permoverview` 失败时发 `ChannelPermissionsUpdated`（权限未知）并上报；上传后的 `ftgetfileinfo` 校验失败按原设计发 `FileUploaded`（2568）或 `FileTransferFailed`。
 
+### Added
+
+- `Event::CommandError` 增加 `return_code: Option<u16>`：被拒命令发出时带的 return code，命令不带则为 `None`。Java 的 `command_error` 事件与 Python 的 `command_error` 字典在命令带 return code 时多一个 `return_code` 键。聊天消息、移动频道、静音这些命令不带 return code，据此可以把「自己状态的修改 / 列目录 / 权限查询被拒」与「聊天消息被拒」区分开。
+
 ### Changed
 
 - 自己的昵称 / 离开状态：同类的未决修改不再互相取代，各自等待裁决；回退目标改为「服务器当前持有的值」（登录时的值，或本连接内最后一次被接受的修改）。连续两次被拒时回到服务器真正保留的名字；先接受后拒绝时回到被接受的那一个；被更新修改取代的旧修改被拒时不动名册，只上报错误。
@@ -19,7 +23,7 @@
 
 ### Notes
 
-- 没有签名变更，没有新增 JNI 符号。
+- 没有方法签名变更，没有新增 JNI 符号；Rust 侧 `Event::CommandError` 多了一个字段，逐字段解构或构造它的代码要补上。
 - 迁移说明见 [`docs/api-changes/v0.2.4.md`](docs/api-changes/v0.2.4.md)。
 
 ## [0.2.3] - 2026-12-14

@@ -3562,7 +3562,7 @@ impl Client {
     /// Whatever waited on that command is settled here — a change to our own
     /// state is taken back, a file list, a permission overview or an upload
     /// check is answered — and the refusal goes out as an `Event::CommandError`
-    /// unless something more specific answered for it.
+    /// naming [return_code], unless something more specific answered for it.
     ///
     /// Both roads lead here: an error without a return code arrives as an
     /// `InMessage::CommandError`, one with a return code as a
@@ -3686,6 +3686,7 @@ impl Client {
                 let event = Event::CommandError {
                     error_id,
                     message,
+                    return_code,
                 };
                 let _ = self.event_tx.send(event.clone());
                 events.push(event);
@@ -5036,6 +5037,19 @@ mod self_state_tests {
             .collect()
     }
 
+    /// The `(error id, return code)` of every refusal in [events].
+    fn command_errors(events: &[Event]) -> Vec<(u32, Option<u16>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::CommandError {
+                    error_id, return_code, ..
+                } => Some((*error_id, *return_code)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn an_accepted_change_is_settled_quietly() {
         let mut client = client_with_self();
@@ -5209,6 +5223,25 @@ mod self_state_tests {
         let events = client.command_refused(0x030d, "invalid channel password".to_string(), None);
 
         assert_eq!(command_error_ids(&events), vec![0x030d]);
+    }
+
+    #[test]
+    fn a_refusal_names_the_code_the_command_was_sent_under() {
+        // What lets an embedder tell which of its commands the server
+        // answered, and a coded command from a text message or a move
+        let mut client = client_with_self();
+        sent_nickname(&mut client, 5, "renamed", "connected-as");
+
+        let events = client.message_result(verdict(5), refused(TsError::ClientNicknameInuse));
+        assert_eq!(command_errors(&events), vec![(0x0201, Some(5))]);
+
+        // A verdict nobody waits for is reported with its code all the same
+        let events = client.message_result(verdict(99), refused(TsError::CommandNotFound));
+        assert_eq!(command_errors(&events), vec![(0x0100, Some(99))]);
+
+        // A command sent without one: a move into a protected channel
+        let events = client.command_refused(0x030d, "invalid channel password".to_string(), None);
+        assert_eq!(command_errors(&events), vec![(0x030d, None)]);
     }
 }
 

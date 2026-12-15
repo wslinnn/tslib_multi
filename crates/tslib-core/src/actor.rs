@@ -467,6 +467,7 @@ mod tests {
             bus.publish(Event::CommandError {
                 error_id: i,
                 message: "x".into(),
+                return_code: None,
             });
         }
         // Control events are queued without a capacity limit.

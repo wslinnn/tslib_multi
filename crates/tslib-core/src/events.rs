@@ -207,6 +207,11 @@ pub enum Event {
     CommandError {
         error_id: u32,
         message: String,
+        /// The return code the refused command was sent with, when it had
+        /// one: what tells an embedder which of its commands the server
+        /// answered. Commands sent without one — a move, a text message —
+        /// are refused with `None` here.
+        return_code: Option<u16>,
     },
 
     /// File list received for a channel directory
