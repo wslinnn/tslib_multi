@@ -96,6 +96,8 @@ arm64 与 x86_64 均已通过。
 - `tsclientlib` 的语音加密固定为开；TS6 文件时间、接收窗口 ACK/空洞、文件 `proto=1`、`capability_extensions` 是依赖层限制，不改 D 只能接受/绕行。
 - `send_with_result` 能拿到 `MessageHandle`，但等待结果需要独立事件泵；不要直接在当前 `Client` 上 await。
 - **带 `returncode` 命令的应答不走 `InMessage::CommandError`（2026-12-15，v0.2.4）**：tsclientlib 把带 `return_code` 的 CommandError 转成 `StreamItem::MessageResult(MessageHandle, Result<(), CommandError>)`，不再产生 `MessageEvent`。所有用 `send_with_result` 发出的命令（自己的状态修改、`ftgetfilelist`、`permoverview`、`ftgetfileinfo`），其成功与拒绝都只在 `process_stream_item` 的 `MessageResult` 分支里处理（`Client::message_result` → `command_refused`）；写在 `match msg { InMessage::CommandError .. }` 里的错误分支对它们**不可达**。新增带结果的命令时在 `command_refused` 里处理，别往 `InMessage::CommandError` 分支加。裁决里没有服务器原文，`CommandError.message` 是 `TsError` 的名称。`Event::CommandError` 带 `return_code`（命令不带时为 `None`）；公开方法都返回 `Result<()>`、不把编号交给调用方，嵌入方只能据此区分「带 returncode 的命令被拒」与「聊天消息 / 移动频道被拒」，要判断自己的某条修改是否被拒得回头读名册里自己那一行。
+- **给公开枚举的 variant 加字段会让 `main` 上的 API 兼容性检查失败（2026-12-15，v0.2.4）**：`Event` 没有 `#[non_exhaustive]`，cargo-semver-checks 把 `enum_struct_variant_field_added` 判为 major，`api.yml` 在 `tslib-core` 上标红。这是 0.x 允许的 C 级变更：在 `docs/api-changes` 标 C 并给迁移片段即可，不影响 tag 的发布工作流；下一次推送 `main` 时基线更新，不再报。
+- 遗留：`get_file_info` 的待定表 `pending_file_info_queries` 在 `command_refused` 里没有清理，被拒的查询只留下一条不再匹配的记录（没有功能影响，不像 `pending_file_lists` 那样阻塞后续请求）；下次改动这一带时顺手补上。
 - 文件下载默认内存上限 64 MiB、idle timeout 30 s、chunk 64 KiB；大文件不要静默截断。
 
 ## 5. 当前状态与计划
